@@ -75,3 +75,14 @@ withdrawable liquidity on its own, so their sum can exceed what the vault can pa
 keeps their tokens. Each SNAP pays only from its own shares. The liquidity free in the vault's
 Morpho market is orders of magnitude larger than both SNAPs' shares together, so the double count
 matters only when that market is almost fully borrowed, and then neither SNAP could pay anyway.
+
+## REDS-7: `maxPrice` compares the price rounded down to one stable base unit
+
+**Issue.** The price is converted to stable base units per 1e18 base units of the RWA and rounded
+down before it is compared with `maxPrice`, in the sale path and in `setAsset` / `setMaxPrice`. A
+feed price less than one stable base unit (0.000001 USDC per whole token) above `maxPrice` passes.
+
+**Why it is accepted.** The cap decides only whether SNAP buys; the payout is always the feed price
+minus the discount, so nothing is overpaid. A difference below one base unit is below the cap's own
+resolution. The cap is a sanity limit set well above the NAV, to stop buying at a price taken as
+wrong, and such a price differs from the NAV by far more than one base unit.
