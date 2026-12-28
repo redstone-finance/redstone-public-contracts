@@ -39,25 +39,31 @@ contract SnapMidas is RedeemingSnap {
     event MidasRedeemRequested(
         address indexed rwa, address indexed redemptionVault, uint256 indexed requestId, uint256 amount
     );
-    event MidasRedemptionBooked(address indexed rwa, uint256 indexed requestId, uint256 amount, uint256 stableDeposited);
+    event MidasRedemptionBooked(
+        address indexed rwa, uint256 indexed requestId, uint256 amount, uint256 stableDeposited
+    );
     event ReturnedAccounted(
         address indexed rwa, address indexed redemptionVault, uint256 indexed requestId, uint256 amount
     );
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor(IERC4626 _vault, address _redeemer, address _sanctionsList)
-        RedeemingSnap(_vault, _redeemer, _sanctionsList)
-    {}
+    constructor(IERC4626 _vault, address _sanctionsList) RedeemingSnap(_vault, _sanctionsList) {}
     function midasVault(address rwa) external view returns (address) {
         return _getMidasStorage().midasVault[rwa];
     }
     function filed(address rwa, address redemptionVault, uint256 requestId) external view returns (uint256) {
         return _getMidasStorage().filed[rwa][redemptionVault][requestId];
     }
-    function setMidasVault(address rwa, address redemptionVault) external onlyOwner {
+    function setMidasVault(address rwa, address redemptionVault) external onlyOwner whenNotPaused {
         _getMidasStorage().midasVault[rwa] = redemptionVault;
         emit MidasVaultSet(rwa, redemptionVault);
     }
-    function redeemAtMidas(address rwa, uint256 amount) external onlyRedeemer nonReentrant returns (uint256 requestId) {
+    function redeemAtMidas(address rwa, uint256 amount)
+        external
+        onlyRedeemer
+        whenNotPaused
+        nonReentrant
+        returns (uint256 requestId)
+    {
         SnapMidasStorageData storage m = _getMidasStorage();
         address redemptionVault = m.midasVault[rwa];
         require(redemptionVault != address(0), "NO_MIDAS_VAULT");
@@ -76,6 +82,7 @@ contract SnapMidas is RedeemingSnap {
     function bookMidasRedemption(address rwa, address redemptionVault, uint256 requestId)
         external
         onlyRedeemer
+        whenNotPaused
         nonReentrant
     {
         mapping(uint256 => uint256) storage filed_ = _getMidasStorage().filed[rwa][redemptionVault];
@@ -84,12 +91,13 @@ contract SnapMidas is RedeemingSnap {
         (,, uint8 status,,,) = IMidasRedemptionVault(redemptionVault).redeemRequests(requestId);
         require(status == MIDAS_PROCESSED, "NOT_PROCESSED");
         delete filed_[requestId];
-        _lowerExposure(rwa, amount);
+        _reduceExposure(rwa, amount);
         emit MidasRedemptionBooked(rwa, requestId, amount, _depositHeld());
     }
     function accountReturned(address rwa, address redemptionVault, uint256 requestId, uint256 amount)
         external
         onlyRedeemer
+        whenNotPaused
         nonReentrant
     {
         mapping(uint256 => uint256) storage filed_ = _getMidasStorage().filed[rwa][redemptionVault];
@@ -104,14 +112,14 @@ contract SnapMidas is RedeemingSnap {
         accounted_[rwa] += amount;
         emit ReturnedAccounted(rwa, redemptionVault, requestId, amount);
     }
-    function writeOff(address rwa, address redemptionVault, uint256 requestId) external onlyOwner {
+    function writeOff(address rwa, address redemptionVault, uint256 requestId) external onlyOwner whenNotPaused {
         mapping(uint256 => uint256) storage filed_ = _getMidasStorage().filed[rwa][redemptionVault];
         uint256 amount = filed_[requestId];
         require(amount > 0, "NOT_FILED");
         (,, uint8 status,,,) = IMidasRedemptionVault(redemptionVault).redeemRequests(requestId);
         require(status != MIDAS_PROCESSED, "PROCESSED");
         delete filed_[requestId];
-        _lowerExposure(rwa, amount);
+        _reduceExposure(rwa, amount);
     }
     function _getMidasStorage() private pure returns (SnapMidasStorageData storage) {
         return SnapMidasStorageV1.load();
