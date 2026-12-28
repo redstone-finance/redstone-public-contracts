@@ -26,20 +26,18 @@ contract SnapOpenEden is RedeemingSnap {
     event OpenEdenQueuedLowered(address indexed rwa, uint256 amount);
     event OpenEdenMinRedeemSet(address indexed rwa, uint256 amount);
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor(IERC4626 _vault, address _redeemer, address _sanctionsList)
-        RedeemingSnap(_vault, _redeemer, _sanctionsList)
-    {}
+    constructor(IERC4626 _vault, address _sanctionsList) RedeemingSnap(_vault, _sanctionsList) {}
     function queued(address rwa) external view returns (uint256) {
         return _getOpenEdenStorage().queued[rwa];
     }
     function minRedeem(address rwa) external view returns (uint256) {
         return _getOpenEdenStorage().minRedeem[rwa];
     }
-    function setMinRedeem(address rwa, uint256 amount) external onlyOwner {
+    function setMinRedeem(address rwa, uint256 amount) external onlyOwner whenNotPaused {
         _getOpenEdenStorage().minRedeem[rwa] = amount;
         emit OpenEdenMinRedeemSet(rwa, amount);
     }
-    function redeemAtOpenEden(address rwa, uint256 amount) external onlyRedeemer nonReentrant {
+    function redeemAtOpenEden(address rwa, uint256 amount) external onlyRedeemer whenNotPaused nonReentrant {
         require(amount > 0, "ZERO_AMOUNT");
         uint256 min = _getOpenEdenStorage().minRedeem[rwa];
         require(min > 0, "NO_MIN_REDEEM");
@@ -54,7 +52,7 @@ contract SnapOpenEden is RedeemingSnap {
         accounted_[rwa] -= amount;
         emit OpenEdenRedeemRequested(rwa, amount);
     }
-    function bookOpenEdenRedemption(address rwa) external onlyRedeemer nonReentrant {
+    function bookOpenEdenRedemption(address rwa) external onlyRedeemer whenNotPaused nonReentrant {
         SnapOpenEdenStorageData storage o = _getOpenEdenStorage();
         uint256 pending = IOpenEdenVault(rwa).getWithdrawalUserInfo(address(this));
         uint256 queued_ = o.queued[rwa];
@@ -67,10 +65,10 @@ contract SnapOpenEden is RedeemingSnap {
         require(returned + redeemed > 0, "NOT_PROCESSED");
         o.queued[rwa] = rest - redeemed;
         if (returned > 0) accounted_[rwa] += returned;
-        if (redeemed > 0) _lowerExposure(rwa, redeemed);
+        if (redeemed > 0) _reduceExposure(rwa, redeemed);
         emit OpenEdenRedemptionBooked(rwa, redeemed, returned, _depositHeld());
     }
-    function lowerQueued(address rwa, uint256 amount) external onlyOwner {
+    function lowerQueued(address rwa, uint256 amount) external onlyOwner whenNotPaused {
         SnapOpenEdenStorageData storage o = _getOpenEdenStorage();
         require(amount > 0 && amount <= o.queued[rwa], "EXCEEDS_QUEUED");
         require(

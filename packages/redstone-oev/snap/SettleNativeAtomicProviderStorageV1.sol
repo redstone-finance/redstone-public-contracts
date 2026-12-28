@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity ^0.8.24;
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 struct Asset {
     address priceFeed;
     uint16 discountBps;
@@ -7,10 +8,11 @@ struct Asset {
     uint256 maxExposure;
     uint256 exposure;
     uint256 maxPrice;
+    uint256 minPrice;
 }
 struct SettleNativeAtomicProviderStorageData {
     mapping(address => Asset) assets;
-    address pauser;
+    address legacyPauser;
     bool paused;
     address stableFeed;
     uint16 stableMaxDeviationBps;
@@ -19,6 +21,10 @@ struct SettleNativeAtomicProviderStorageData {
     bool depegCheckDisabled;
     mapping(address => bool) fillers;
     mapping(address => uint256) accounted;
+    EnumerableSet.AddressSet pausers;
+    address liquidityProvider;
+    address pendingImplementation;
+    uint64 upgradeReadyAt;
 }
 library SettleNativeAtomicProviderStorageV1 {
     // keccak256("RedStone.Oev.SettleNativeAtomicProvider.Storage.V1")

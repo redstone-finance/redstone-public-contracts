@@ -6,8 +6,15 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
-import {Asset, SettleNativeAtomicProviderStorageData, SettleNativeAtomicProviderStorageV1} from "./SettleNativeAtomicProviderStorageV1.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import {
+    Asset,
+    SettleNativeAtomicProviderStorageData,
+    SettleNativeAtomicProviderStorageV1
+} from "./SettleNativeAtomicProviderStorageV1.sol";
 interface IDecimals {
     function decimals() external view returns (uint8);
 }
@@ -30,31 +37,54 @@ interface IMorpho {
     function market(bytes32 marketId)
         external
         view
-        returns (uint128 totalSupplyAssets, uint128 totalSupplyShares, uint128 totalBorrowAssets, uint128 totalBorrowShares, uint128 lastUpdate, uint128 fee);
+        returns (
+            uint128 totalSupplyAssets,
+            uint128 totalSupplyShares,
+            uint128 totalBorrowAssets,
+            uint128 totalBorrowShares,
+            uint128 lastUpdate,
+            uint128 fee
+        );
 }
-contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, ReentrancyGuardTransient {
+contract SettleNativeAtomicProvider is
+    Initializable,
+    UUPSUpgradeable,
+    Ownable2StepUpgradeable,
+    ReentrancyGuardTransient
+{
     using SafeERC20 for IERC20;
+    using EnumerableSet for EnumerableSet.AddressSet;
     uint256 private constant BPS = 10_000;
     uint256 private constant MAX_DECIMALS = 18;
     uint256 private constant RWA_UNITS = 1e18;
+    uint256 public constant UPGRADE_DELAY = 2 days;
     /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
     IERC4626 public immutable vault;
     /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
     IERC20 public immutable stable;
     event Sold(address indexed seller, address indexed rwa, uint256 rwaReceived, uint256 stablePaid);
     event AssetSet(
-        address indexed rwa, address indexed priceFeed, uint16 discountBps, uint32 maxAge, uint256 maxExposure, uint256 maxPrice
+        address indexed rwa,
+        address indexed priceFeed,
+        uint16 discountBps,
+        uint32 maxAge,
+        uint256 maxExposure,
+        uint256 maxPrice
     );
     event VaultFunded(uint256 stableAmount);
     event ExposureReduced(address indexed rwa, uint256 rwaRedeemed);
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
     event StableFeedSet(address indexed feed, uint16 maxDeviationBps, uint32 maxAge);
     event MorphoAdapterFactorySet(address indexed factory);
-    event PauserSet(address indexed pauser);
+    event PauserSet(address indexed pauser, bool allowed);
     event Paused(address indexed account);
     event Unpaused(address indexed account);
     event DepegCheckDisabledSet(bool disabled);
     event FillerSet(address indexed filler, bool allowed);
+    event MinPriceSet(address indexed rwa, uint256 minPrice);
+    event LiquidityProviderSet(address indexed liquidityProvider);
+    event UpgradeScheduled(address indexed implementation, uint256 readyAt);
+    event UpgradeCancelled(address indexed implementation);
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor(IERC4626 _vault) {
         vault = _vault;
@@ -63,6 +93,10 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
     }
     function initialize(address initialOwner) public initializer {
         __Ownable_init(initialOwner);
+    }
+    modifier whenNotPaused() {
+        require(!_getStorage().paused, "PAUSED");
+        _;
     }
     modifier whenOpen() {
         require(!_getStorage().paused, "PAUSED");
@@ -75,14 +109,24 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
     function paused() external view returns (bool) {
         return _getStorage().paused;
     }
-    function pauser() external view returns (address) {
-        return _getStorage().pauser;
+    function pendingUpgrade() external view returns (address implementation, uint256 readyAt) {
+        SettleNativeAtomicProviderStorageData storage $ = _getStorage();
+        return ($.pendingImplementation, $.upgradeReadyAt);
+    }
+    function pausers() external view returns (address[] memory) {
+        return _getStorage().pausers.values();
+    }
+    function isPauser(address account) public view returns (bool) {
+        return _getStorage().pausers.contains(account);
     }
     function morphoAdapterFactory() external view returns (address) {
         return _getStorage().morphoAdapterFactory;
     }
     function depegCheckDisabled() external view returns (bool) {
         return _getStorage().depegCheckDisabled;
+    }
+    function liquidityProvider() external view returns (address) {
+        return _getStorage().liquidityProvider;
     }
     function isFiller(address account) external view returns (bool) {
         return _getStorage().fillers[account];
@@ -122,10 +166,16 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         return roomUnderCap < roomInVault ? roomUnderCap : roomInVault;
     }
     function vaultLiquidity() public view returns (uint256) {
-        uint256 value = vault.previewRedeem(vault.balanceOf(address(this)));
+        address holder = _liquidityHolder();
+        uint256 shares = vault.balanceOf(holder);
+        if (holder != address(this)) {
+            uint256 allowed = vault.allowance(holder, address(this));
+            if (allowed < shares) shares = allowed;
+        }
+        uint256 value = vault.previewRedeem(shares);
         uint256 liquid;
         if (_getStorage().morphoAdapterFactory == address(0)) {
-            try vault.maxWithdraw(address(this)) returns (uint256 available) {
+            try vault.maxWithdraw(holder) returns (uint256 available) {
                 liquid = available;
             } catch {}
         } else {
@@ -145,7 +195,8 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         if (adapter != IMorphoAdapterFactory(factory).morphoMarketV1AdapterV2(address(vault))) return 0;
         if (!morphoVault.isAdapter(adapter)) return 0;
         bytes32 marketId = keccak256(morphoVault.liquidityData());
-        (uint128 supplyAssets,, uint128 borrowAssets,,,) = IMorpho(IMorphoMarketAdapter(adapter).morpho()).market(marketId);
+        (uint128 supplyAssets,, uint128 borrowAssets,,,) =
+            IMorpho(IMorphoMarketAdapter(adapter).morpho()).market(marketId);
         uint256 freeInMarket = supplyAssets > borrowAssets ? supplyAssets - borrowAssets : 0;
         uint256 ourPosition = IMorphoMarketAdapter(adapter).expectedSupplyAssets(marketId);
         return ourPosition < freeInMarket ? ourPosition : freeInMarket;
@@ -166,36 +217,53 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         uint32 maxAge,
         uint256 maxExposure,
         uint256 maxPrice
-    ) external onlyOwner {
+    ) external onlyOwner whenNotPaused {
+        require(maxPrice >= _getStorage().assets[rwa].minPrice, "MIN_ABOVE_MAX");
         require(priceFeed != address(0), "ZERO_FEED");
         require(maxAge > 0, "ZERO_MAX_AGE");
         _requirePriceUnder(rwa, priceFeed, maxAge, maxPrice);
         _setAsset(rwa, priceFeed, discountBps, maxAge, maxExposure, maxPrice);
     }
-    function setDiscount(address rwa, uint16 discountBps) external onlyOwner {
+    function setDiscount(address rwa, uint16 discountBps) external onlyOwner whenNotPaused {
         Asset storage a = _listedAsset(rwa);
         _setAsset(rwa, a.priceFeed, discountBps, a.maxAge, a.maxExposure, a.maxPrice);
     }
-    function setMaxAge(address rwa, uint32 maxAge) external onlyOwner {
+    function setMaxAge(address rwa, uint32 maxAge) external onlyOwner whenNotPaused {
         require(maxAge > 0, "ZERO_MAX_AGE");
         Asset storage a = _listedAsset(rwa);
         if (maxAge > a.maxAge) _requireUsableFeed(a.priceFeed, maxAge);
         _setAsset(rwa, a.priceFeed, a.discountBps, maxAge, a.maxExposure, a.maxPrice);
     }
-    function setMaxExposure(address rwa, uint256 maxExposure) external onlyOwner {
+    function setMaxExposure(address rwa, uint256 maxExposure) external onlyOwner whenNotPaused {
         Asset storage a = _listedAsset(rwa);
         _setAsset(rwa, a.priceFeed, a.discountBps, a.maxAge, maxExposure, a.maxPrice);
     }
-    function setMaxPrice(address rwa, uint256 maxPrice) external onlyOwner {
+    function setMaxPrice(address rwa, uint256 maxPrice) external onlyOwner whenNotPaused {
         Asset storage a = _listedAsset(rwa);
         if (maxPrice > a.maxPrice) _requirePriceUnder(rwa, a.priceFeed, a.maxAge, maxPrice);
         _setAsset(rwa, a.priceFeed, a.discountBps, a.maxAge, a.maxExposure, maxPrice);
     }
-    function removeAsset(address rwa) external onlyOwner {
+    function setMinPrice(address rwa, uint256 minPrice) external onlyOwner whenNotPaused {
+        Asset storage a = _listedAsset(rwa);
+        require(minPrice <= a.maxPrice, "MIN_ABOVE_MAX");
+        if (minPrice < a.minPrice) {
+            _requireUsableFeed(a.priceFeed, a.maxAge);
+            (bool ok, uint256 value, uint256 units) = _value(rwa, a.priceFeed, a.maxAge);
+            require(ok, "RWA_UNREADABLE");
+            require(Math.mulDiv(value, RWA_UNITS, units) >= minPrice, "BELOW_MIN_PRICE");
+        }
+        a.minPrice = minPrice;
+        emit MinPriceSet(rwa, minPrice);
+    }
+    function removeAsset(address rwa) external onlyOwner whenNotPaused {
         Asset storage a = _listedAsset(rwa);
         _setAsset(rwa, address(0), a.discountBps, a.maxAge, a.maxExposure, a.maxPrice);
+        if (a.minPrice != 0) {
+            a.minPrice = 0;
+            emit MinPriceSet(rwa, 0);
+        }
     }
-    function setStableFeed(address feed, uint16 maxDeviationBps, uint32 maxAge) external onlyOwner {
+    function setStableFeed(address feed, uint16 maxDeviationBps, uint32 maxAge) external onlyOwner whenNotPaused {
         if (feed == address(0)) {
             require(maxDeviationBps == 0 && maxAge == 0, "PARAMS_WITH_ZERO_FEED");
         } else {
@@ -211,11 +279,11 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         $.stableMaxAge = maxAge;
         emit StableFeedSet(feed, maxDeviationBps, maxAge);
     }
-    function setDepegCheckDisabled(bool disabled) external onlyOwner {
+    function setDepegCheckDisabled(bool disabled) external onlyOwner whenNotPaused {
         _getStorage().depegCheckDisabled = disabled;
         emit DepegCheckDisabledSet(disabled);
     }
-    function setMorphoAdapterFactory(address factory) external onlyOwner {
+    function setMorphoAdapterFactory(address factory) external onlyOwner whenNotPaused {
         if (factory != address(0)) {
             try IMorphoVaultV2(address(vault)).liquidityAdapter() returns (address) {}
             catch {
@@ -226,35 +294,76 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         _getStorage().morphoAdapterFactory = factory;
         emit MorphoAdapterFactorySet(factory);
     }
-    function setFiller(address account, bool allowed) external onlyOwner {
+    function setFiller(address account, bool allowed) external onlyOwner whenNotPaused {
         _getStorage().fillers[account] = allowed;
         emit FillerSet(account, allowed);
     }
-    function setPauser(address account) external onlyOwner {
-        _getStorage().pauser = account;
-        emit PauserSet(account);
+    function setLiquidityProvider(address account) external onlyOwner whenNotPaused {
+        require(account != address(this), "SELF_LP");
+        _getStorage().liquidityProvider = account;
+        emit LiquidityProviderSet(account);
+    }
+    function setPauser(address account, bool allowed) external onlyOwner {
+        require(account != address(0), "ZERO_ACCOUNT");
+        EnumerableSet.AddressSet storage pausers_ = _getStorage().pausers;
+        if (allowed) pausers_.add(account);
+        else pausers_.remove(account);
+        emit PauserSet(account, allowed);
     }
     function pause() external {
         SettleNativeAtomicProviderStorageData storage $ = _getStorage();
-        require(msg.sender == $.pauser || msg.sender == owner(), "NOT_PAUSER");
+        require($.pausers.contains(msg.sender) || msg.sender == owner(), "NOT_PAUSER");
         $.paused = true;
         emit Paused(msg.sender);
+    }
+    function scheduleUpgrade(address implementation) external onlyOwner {
+        require(implementation.code.length > 0, "NO_CODE");
+        SettleNativeAtomicProvider next = SettleNativeAtomicProvider(implementation);
+        try next.proxiableUUID() returns (bytes32 slot) {
+            require(slot == ERC1967Utils.IMPLEMENTATION_SLOT, "NOT_UUPS");
+        } catch {
+            revert("NOT_UUPS");
+        }
+        require(next.stable() == stable && next.vault().asset() == address(stable), "ASSET_MISMATCH");
+        try next.UPGRADE_DELAY() returns (uint256 delay) {
+            require(delay >= UPGRADE_DELAY, "NO_TIMELOCK");
+        } catch {
+            revert("NO_TIMELOCK");
+        }
+        SettleNativeAtomicProviderStorageData storage $ = _getStorage();
+        uint256 readyAt = block.timestamp + UPGRADE_DELAY;
+        $.pendingImplementation = implementation;
+        $.upgradeReadyAt = uint64(readyAt);
+        emit UpgradeScheduled(implementation, readyAt);
+    }
+    function cancelUpgrade() external onlyOwner {
+        SettleNativeAtomicProviderStorageData storage $ = _getStorage();
+        address implementation = $.pendingImplementation;
+        require(implementation != address(0), "NO_UPGRADE");
+        delete $.pendingImplementation;
+        delete $.upgradeReadyAt;
+        emit UpgradeCancelled(implementation);
     }
     function unpause() external onlyOwner {
         _getStorage().paused = false;
         emit Unpaused(msg.sender);
     }
-    function fundVault(uint256 stableAmount) external onlyOwner {
+    function fundVault(uint256 stableAmount) external onlyOwner whenNotPaused nonReentrant {
         _fundVault(stableAmount);
     }
-    function reduceExposure(address rwa, uint256 rwaRedeemed) external onlyOwner {
+    function reduceExposure(address rwa, uint256 rwaRedeemed) external onlyOwner whenNotPaused {
         _reduceExposure(rwa, rwaRedeemed);
     }
-    function bookRedemption(address rwa, uint256 rwaRedeemed, uint256 stableAmount) external onlyOwner {
+    function bookRedemption(address rwa, uint256 rwaRedeemed, uint256 stableAmount)
+        external
+        onlyOwner
+        whenNotPaused
+        nonReentrant
+    {
         _reduceExposure(rwa, rwaRedeemed);
         _fundVault(stableAmount);
     }
-    function withdrawERC20(address token, address to, uint256 amount) external onlyOwner {
+    function withdrawERC20(address token, address to, uint256 amount) external onlyOwner whenNotPaused nonReentrant {
         IERC20(token).safeTransfer(to, amount);
         mapping(address => uint256) storage accounted_ = _getStorage().accounted;
         uint256 balance = IERC20(token).balanceOf(address(this));
@@ -264,12 +373,19 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
     function renounceOwnership() public pure override {
         revert("NO_RENOUNCE");
     }
+    function _liquidityHolder() internal view returns (address) {
+        address lp = _getStorage().liquidityProvider;
+        return lp == address(0) ? address(this) : lp;
+    }
     function _getStorage() internal pure returns (SettleNativeAtomicProviderStorageData storage) {
         return SettleNativeAtomicProviderStorageV1.load();
     }
     function _authorizeUpgrade(address newImplementation) internal override onlyOwner {
-        SettleNativeAtomicProvider newImpl = SettleNativeAtomicProvider(newImplementation);
-        require(newImpl.stable() == stable && newImpl.vault().asset() == address(stable), "ASSET_MISMATCH");
+        SettleNativeAtomicProviderStorageData storage $ = _getStorage();
+        require(newImplementation != address(0) && newImplementation == $.pendingImplementation, "NOT_SCHEDULED");
+        require(block.timestamp >= $.upgradeReadyAt, "TIMELOCKED");
+        delete $.pendingImplementation;
+        delete $.upgradeReadyAt;
     }
     function _listedAsset(address rwa) private view returns (Asset storage a) {
         a = _getStorage().assets[rwa];
@@ -303,17 +419,17 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         a.exposure += amountIn;
         require(a.exposure <= a.maxExposure, "MAX_EXPOSURE");
         $.accounted[rwa] += amountIn;
-        vault.withdraw(amountOut, msg.sender, address(this));
+        vault.withdraw(amountOut, msg.sender, _liquidityHolder());
         emit Sold(msg.sender, rwa, amountIn, amountOut);
     }
-    function _fundVault(uint256 stableAmount) private {
+    function _fundVault(uint256 stableAmount) internal {
         uint256 held = stable.balanceOf(address(this));
         if (held < stableAmount) stable.safeTransferFrom(msg.sender, address(this), stableAmount - held);
         stable.forceApprove(address(vault), stableAmount);
-        vault.deposit(stableAmount, address(this));
+        vault.deposit(stableAmount, _liquidityHolder());
         emit VaultFunded(stableAmount);
     }
-    function _reduceExposure(address rwa, uint256 rwaRedeemed) private {
+    function _reduceExposure(address rwa, uint256 rwaRedeemed) internal {
         Asset storage a = _getStorage().assets[rwa];
         require(a.exposure >= rwaRedeemed, "EXCEEDS_EXPOSURE");
         a.exposure -= rwaRedeemed;
@@ -326,7 +442,9 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
     }
     function _exchangeRate(address rwa, Asset storage a) private view returns (uint256 numerator, uint256 denominator) {
         (bool ok, uint256 value, uint256 units) = _value(rwa, a.priceFeed, a.maxAge);
-        if (!ok || _perRwaUnits(value, units) > a.maxPrice) return (0, 0);
+        if (!ok || _perRwaUnits(value, units) > a.maxPrice || Math.mulDiv(value, RWA_UNITS, units) < a.minPrice) {
+            return (0, 0);
+        }
         numerator = value * (BPS - a.discountBps);
         denominator = units * BPS;
     }
@@ -343,7 +461,7 @@ contract SettleNativeAtomicProvider is Initializable, UUPSUpgradeable, Ownable2S
         return (true, price * stableScale, feedScale * rwaScale);
     }
     function _perRwaUnits(uint256 value, uint256 units) private pure returns (uint256) {
-        return (value * RWA_UNITS) / units;
+        return Math.mulDiv(value, RWA_UNITS, units, Math.Rounding.Ceil);
     }
     function _requireUsableFeed(address feed, uint32 maxAge) private view {
         (bool hasPrice,) = _readPrice(feed, maxAge);
